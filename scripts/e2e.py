@@ -1,0 +1,92 @@
+"""Prueba de los flujos principales. Uso: npm run single && python3 scripts/e2e.py"""
+import pathlib, sys
+from playwright.sync_api import sync_playwright
+
+root = pathlib.Path(__file__).resolve().parent.parent
+url = (root / "dist/recover-demo.html").as_uri()
+shots = root / "dist/shots"; shots.mkdir(exist_ok=True)
+errors = []
+
+def check(cond, msg):
+    print(("OK   " if cond else "FAIL ") + msg)
+    if not cond: errors.append(msg)
+
+with sync_playwright() as p:
+    b = p.chromium.launch()
+    for name, vp in [("desktop", {"width": 1366, "height": 850}), ("mobile", {"width": 390, "height": 800})]:
+        pg = b.new_page(viewport=vp, accept_downloads=True)
+        pg.on("pageerror", lambda e: errors.append(str(e)))
+        pg.on("console", lambda m: m.type == "error" and errors.append(m.text))
+        def overflow(tag):
+            check(pg.evaluate("document.documentElement.scrollWidth <= innerWidth + 1"), f"{name}: sin scroll horizontal en {tag}")
+        pg.goto(url); pg.wait_for_selector("h1"); pg.wait_for_timeout(600)
+        overflow("landing"); pg.screenshot(path=shots / f"{name}-landing.png")
+        pg.screenshot(path=shots / f"{name}-landing-full.png", full_page=True)
+        pg.get_by_role("link", name="Explorar demostración").click()
+        body = pg.locator("main")
+        for t in ["124", "38", "17", "USD 420.000"]:
+            check(t in body.inner_text(), f"{name}: panel muestra {t}")
+        overflow("panel"); pg.screenshot(path=shots / f"{name}-panel.png", full_page=True)
+        pg.get_by_label("Filtrar por estado").select_option("sin")
+        check("de 17" in body.inner_text(), f"{name}: filtro sin seguimiento = 17")
+        pg.get_by_label("Filtrar por estado").select_option("prioritarias")
+        check("de 8" in body.inner_text(), f"{name}: filtro prioritarias = 8")
+        pg.get_by_role("button", name="Oportunidad", exact=True).click()
+        pg.get_by_role("button", name="Recuperar oportunidad").click()
+        pg.wait_for_selector("#msg")
+        pg.fill("#msg", "Hola Federico, mensaje editado.")
+        pg.get_by_role("button", name="Aprobar mensaje").click()
+        pg.get_by_role("button", name="Simular envío por WhatsApp").click()
+        pg.wait_for_selector("text=Respuesta ficticia", timeout=8000)
+        check("mensaje editado" in body.inner_text(), f"{name}: se envía el texto editado")
+        overflow("oportunidad"); pg.screenshot(path=shots / f"{name}-recovery.png", full_page=True)
+        pg.get_by_role("button", name="Ver el panel actualizado").click()
+        pg.get_by_label("Filtrar por estado").select_option("sin")
+        check("de 16" in body.inner_text(), f"{name}: sin seguimiento baja a 16")
+        pg.get_by_label("Filtrar por estado").select_option("reactivadas")
+        check("Negociación reactivada" in body.inner_text(), f"{name}: aparece reactivada")
+        pg.get_by_role("button", name="Reiniciar").click()
+        check("Oportunidad abandonada" in body.inner_text(), f"{name}: reiniciar restaura")
+        pg.get_by_role("button", name="Cotizador").click()
+        before = pg.get_by_test_id("total").inner_text()
+        pg.get_by_text("Paneles solares").click()
+        check(pg.get_by_test_id("total").inner_text() != before, f"{name}: el total cambia")
+        with pg.expect_download() as d: pg.get_by_role("button", name="Descargar PDF").click()
+        d.value.save_as(shots / f"{name}.pdf")
+        check((shots / f"{name}.pdf").read_bytes()[:4] == b"%PDF", f"{name}: PDF válido")
+        overflow("cotizador"); pg.screenshot(path=shots / f"{name}-quoter.png", full_page=True)
+        # presentación completa
+        pg.goto(url + "#/presentacion"); pg.wait_for_selector("text=1 de 7")
+        nxt = lambda: pg.get_by_role("button", name="Siguiente").click()
+        nxt(); nxt(); nxt()
+        pg.get_by_role("button", name="Recuperar oportunidad").click()
+        pg.wait_for_selector("#msg"); nxt()
+        pg.get_by_role("button", name="Aprobar mensaje").click()
+        pg.get_by_role("button", name="Simular envío por WhatsApp").click()
+        pg.wait_for_selector("text=Respuesta ficticia", timeout=8000)
+        nxt(); overflow("impacto"); pg.screenshot(path=shots / f"{name}-roi.png", full_page=True)
+        check(pg.get_by_test_id("roi").is_visible(), f"{name}: calculadora visible")
+        nxt(); check("USD 1.000" in body.inner_text() and "USD 300" in body.inner_text(), f"{name}: propuesta con precios")
+        pg.screenshot(path=shots / f"{name}-offer.png")
+        pg.get_by_role("link", name="Avanzar con un diagnóstico").click()
+        pg.wait_for_timeout(500)
+        check(pg.locator("#contacto").is_visible(), f"{name}: CTA lleva a contacto")
+        for label, val in [("Nombre", "Ana"), ("Empresa", "Demo SA"), ("Correo o teléfono", "a@demo.test")]:
+            pg.locator("#contacto").get_by_label(label).fill(val)
+        pg.get_by_role("button", name="Preparar solicitud").click()
+        check("Todavía no se envió" in pg.locator("#contacto").inner_text(), f"{name}: formulario honesto")
+        # configurador
+        pg.goto(url + "#/config")
+        pg.get_by_role("button", name="Energía solar").click()
+        pg.goto(url + "#/demo")
+        check("Helio Sur" in pg.locator("header").inner_text() and "USD 186.000" in body.inner_text(), f"{name}: preset aplicado")
+        pg.screenshot(path=shots / f"{name}-solar.png")
+        pg.goto(url + "#/config")
+        for preset in ["Maquinaria industrial", "Concesionarias premium", "Fabricantes de piscinas", "Desarrolladoras inmobiliarias", "Empresas de náutica", "Casas modulares"]:
+            pg.get_by_role("button", name=preset).click()
+            pg.goto(url + "#/demo"); check("NaN" not in body.inner_text(), f"{name}: {preset} carga"); pg.goto(url + "#/config")
+        overflow("config")
+        pg.close()
+    b.close()
+print("\nERRORES:", errors if errors else "ninguno")
+sys.exit(1 if errors else 0)
